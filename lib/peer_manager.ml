@@ -338,6 +338,15 @@ type t = {
   mutable discover : bool;
   mutable is_ibd : unit -> bool;
   next_local_addr_send : (int, float) Hashtbl.t;
+  (* In-flight outbound dials (addr, port) so concurrent refill batches never
+     double-dial the same peer or exceed the parallel dial cap. *)
+  outbound_dialing : (string * int, unit) Hashtbl.t;
+  (* Interruptible sleep wakener for [maintain_connections], signalled when an
+     outbound full-relay peer drops or on [stop]. *)
+  mutable refill_wakeup : unit Lwt.u option;
+  (* Callback wired by [maintain_connections]/[start] to launch immediate
+     outbound replacement dials from [remove_peer]. *)
+  mutable trigger_refill : unit -> unit;
 }
 
 (* Generate a 256-bit eclipse-protection bucket key from /dev/urandom.
@@ -404,7 +413,30 @@ let create ?(config = default_config) ?(asmap : bytes option = None) (network : 
     discover = true;
     is_ibd = (fun () -> false);
     next_local_addr_send = Hashtbl.create 64;
+    outbound_dialing = Hashtbl.create 16;
+    refill_wakeup = None;
+    trigger_refill = (fun () -> ());
   }
+
+(* Wake [maintain_connections] early if it is currently sleeping. *)
+let wake_maintain (pm : t) : unit =
+  match pm.refill_wakeup with
+  | Some u ->
+    pm.refill_wakeup <- None;
+    Lwt.wakeup_later u ()
+  | None -> ()
+
+(* Sleep up to [delay] seconds, returning early if [wake_maintain] fires. *)
+let sleep_interruptible (pm : t) (delay : float) : unit Lwt.t =
+  let waiter, wakener = Lwt.wait () in
+  pm.refill_wakeup <- Some wakener;
+  Lwt.finalize
+    (fun () -> Lwt.pick [ Lwt_unix.sleep delay; waiter ])
+    (fun () ->
+      (match pm.refill_wakeup with
+       | Some u when u == wakener -> pm.refill_wakeup <- None
+       | _ -> ());
+      Lwt.return_unit)
 
 (* Pin the node to a fixed set of --connect peers (Bitcoin Core -connect).
    Call BEFORE [start].  Once set (non-empty), [start] skips DNS seeds +
@@ -1614,7 +1646,9 @@ let would_violate_netgroup_diversity (pm : t) (addr : string) : bool =
   Hashtbl.mem pm.outbound_netgroups netgroup
 
 (* Connect to a peer and add to active peers.
-   Enforces outbound netgroup diversity for eclipse protection. *)
+   Enforces outbound netgroup diversity for eclipse protection and re-checks
+   slot/diversity invariants after the async handshake so concurrent refill
+   dials can never overshoot [max_outbound] or duplicate a netgroup. *)
 let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
   let open Lwt.Syntax in
   let now = Unix.gettimeofday () in
@@ -1626,6 +1660,9 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
      second peer on the same host (e.g. multiple nodes on 127.0.0.1). *)
   else if List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers then
     Lwt.return_unit
+  (* Already dialing this (addr, port)? *)
+  else if Hashtbl.mem pm.outbound_dialing (addr, port) then
+    Lwt.return_unit
   (* Check if banned *)
   else if is_banned pm addr then
     Lwt.return_unit
@@ -1636,92 +1673,112 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
     Lwt.return_unit
   end
   else begin
-    let id = pm.next_peer_id in
-    pm.next_peer_id <- pm.next_peer_id + 1;
-    (* Update last_attempt *)
-    (match Hashtbl.find_opt pm.known_addrs addr with
-     | Some info ->
-       Hashtbl.replace pm.known_addrs addr
-         { info with last_attempt = now }
-     | None -> ());
-    let peer_ref = ref None in
-    Lwt.catch (fun () ->
-      (* connect_outbound_negotiated tries BIP-324 v2 first (when
-         CAMLCOIN_BIP324_V2_OUTBOUND=1 and the address is not in the
-         v1-only LRU cache), falling back to v1 on a fresh socket. The
-         function performs the application version/verack itself (over v2
-         cipher when negotiated, plaintext otherwise), so the previous
-         [Peer.perform_handshake] call is not needed.
-         FIX-56: pass [pm.config.proxy_config] so .onion / .b32.i2p /
-         fc00::/8 dials honour the operator's --proxy / --onion /
-         --i2psam / --cjdnsreachable settings instead of always doing
-         a direct TCP connect (closed W117 BUG-2). *)
-      let* peer = Peer.connect_outbound_negotiated
-        ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
-        ~proxy_config:(Some pm.config.proxy_config) () in
-      peer_ref := Some peer;
-      pm.peers <- peer :: pm.peers;
-      (* Track connection time for eviction algorithm *)
-      Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
-      (* Initialize stale peer tracking *)
-      Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
-      (* Track outbound netgroup for diversity *)
-      Hashtbl.replace pm.outbound_netgroups (netgroup_of_with_pm pm addr) true;
-      (* Start inventory trickling for this peer *)
-      Lwt.async (fun () -> Peer.start_trickling peer);
-      (* Start message loop if enabled (no-op before enable_message_loops) *)
-      pm.start_msg_loop peer;
-      (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
-      on_peer_handshake pm peer;
-      (* Move address to tried table (successful connection) *)
-      let tried_bucket = move_to_tried_table pm addr in
-      (* Update known_addrs with successful connection *)
+    Hashtbl.replace pm.outbound_dialing (addr, port) ();
+    Lwt.finalize (fun () ->
+      let id = pm.next_peer_id in
+      pm.next_peer_id <- pm.next_peer_id + 1;
+      (* Update last_attempt *)
       (match Hashtbl.find_opt pm.known_addrs addr with
        | Some info ->
          Hashtbl.replace pm.known_addrs addr
-           { info with
-             last_connected = now;
-             last_success = now;
-             failures = 0;
-             table_status = InTried tried_bucket }
-       | None ->
-         Hashtbl.replace pm.known_addrs addr
-           { address = addr;
-             port;
-             services = Peer.services_to_int64 peer.services;
-             last_connected = now;
-             last_attempt = now;
-             last_success = now;
-             failures = 0;
-             banned_until = 0.0;
-             source = Manual;
-             table_status = InTried tried_bucket });
-      Lwt.return_unit
-    ) (fun exn ->
-      (* Connection or handshake failed: if Peer.connect succeeded but a
-         later step (e.g. perform_handshake) raised, the peer's fd and
-         Lwt_io channels need to be torn down here. If Peer.connect
-         itself raised, the fd was already closed by its internal
-         Lwt.catch wrapper (see Peer.connect). *)
-      let* () = match !peer_ref with
-        | None -> Lwt.return_unit
-        | Some peer ->
-          Lwt.catch
+           { info with last_attempt = now }
+       | None -> ());
+      let peer_ref = ref None in
+      Lwt.catch (fun () ->
+        (* connect_outbound_negotiated tries BIP-324 v2 first (when
+           CAMLCOIN_BIP324_V2_OUTBOUND=1 and the address is not in the
+           v1-only LRU cache), falling back to v1 on a fresh socket. The
+           function performs the application version/verack itself (over v2
+           cipher when negotiated, plaintext otherwise), so the previous
+           [Peer.perform_handshake] call is not needed.
+           FIX-56: pass [pm.config.proxy_config] so .onion / .b32.i2p /
+           fc00::/8 dials honour the operator's --proxy / --onion /
+           --i2psam / --cjdnsreachable settings instead of always doing
+           a direct TCP connect (closed W117 BUG-2). *)
+        let* peer = Peer.connect_outbound_negotiated
+          ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
+          ~proxy_config:(Some pm.config.proxy_config) () in
+        peer_ref := Some peer;
+        (* Re-check outbound budget, duplicate peer, netgroup diversity, and
+           network_active state after the async handshake: a faster concurrent
+           dial may have already filled the slot. *)
+        if (not pm.network_active)
+           || outbound_peer_count pm >= pm.config.max_outbound
+           || List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers
+           || would_violate_netgroup_diversity pm addr
+        then begin
+          let* () = Lwt.catch
             (fun () -> Peer.disconnect peer)
             (fun _ -> Lwt.return_unit)
-      in
-      (* Connection failed, record failure *)
-      Log.debug (fun m -> m "Connection to %s:%d failed: %s"
-        addr port (Printexc.to_string exn));
-      (match Hashtbl.find_opt pm.known_addrs addr with
-       | Some info ->
-         Hashtbl.replace pm.known_addrs addr
-           { info with
-             failures = info.failures + 1;
-             last_attempt = now }
-       | None -> ());
-      Lwt.return_unit
-    )
+          in
+          Lwt.return_unit
+        end else begin
+          pm.peers <- peer :: pm.peers;
+          (* Track connection time for eviction algorithm *)
+          Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
+          (* Initialize stale peer tracking *)
+          Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
+          (* Track outbound netgroup for diversity *)
+          Hashtbl.replace pm.outbound_netgroups (netgroup_of_with_pm pm addr) true;
+          (* Start inventory trickling for this peer *)
+          Lwt.async (fun () -> Peer.start_trickling peer);
+          (* Start message loop if enabled (no-op before enable_message_loops) *)
+          pm.start_msg_loop peer;
+          (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
+          on_peer_handshake pm peer;
+          (* Move address to tried table (successful connection) *)
+          let tried_bucket = move_to_tried_table pm addr in
+          (* Update known_addrs with successful connection *)
+          (match Hashtbl.find_opt pm.known_addrs addr with
+           | Some info ->
+             Hashtbl.replace pm.known_addrs addr
+               { info with
+                 last_connected = now;
+                 last_success = now;
+                 failures = 0;
+                 table_status = InTried tried_bucket }
+           | None ->
+             Hashtbl.replace pm.known_addrs addr
+               { address = addr;
+                 port;
+                 services = Peer.services_to_int64 peer.services;
+                 last_connected = now;
+                 last_attempt = now;
+                 last_success = now;
+                 failures = 0;
+                 banned_until = 0.0;
+                 source = Manual;
+                 table_status = InTried tried_bucket });
+          Lwt.return_unit
+        end
+      ) (fun exn ->
+        (* Connection or handshake failed: if Peer.connect succeeded but a
+           later step (e.g. perform_handshake) raised, the peer's fd and
+           Lwt_io channels need to be torn down here. If Peer.connect
+           itself raised, the fd was already closed by its internal
+           Lwt.catch wrapper (see Peer.connect). *)
+        let* () = match !peer_ref with
+          | None -> Lwt.return_unit
+          | Some peer ->
+            Lwt.catch
+              (fun () -> Peer.disconnect peer)
+              (fun _ -> Lwt.return_unit)
+        in
+        (* Connection failed, record failure *)
+        Log.debug (fun m -> m "Connection to %s:%d failed: %s"
+          addr port (Printexc.to_string exn));
+        (match Hashtbl.find_opt pm.known_addrs addr with
+         | Some info ->
+           Hashtbl.replace pm.known_addrs addr
+             { info with
+               failures = info.failures + 1;
+               last_attempt = now }
+         | None -> ());
+        Lwt.return_unit
+      )
+    ) (fun () ->
+      Hashtbl.remove pm.outbound_dialing (addr, port);
+      Lwt.return_unit)
   end
 
 (* Force-connect a peer (for addnode RPC): bypasses outbound limit and
@@ -1905,6 +1962,15 @@ let remove_peer (pm : t) (peer_id : int) : unit Lwt.t =
     (* Remove from high-bandwidth compact block list (BIP 152) *)
     pm.hb_compact_peers <- List.filter ((<>) peer_id) pm.hb_compact_peers;
     List.iter (fun hook -> try hook peer_id with _ -> ()) pm.peer_removed_hooks;
+    (* Immediately trigger outbound refill when a full-relay outbound peer
+       drops so we do not sit below max_outbound waiting for the periodic
+       maintenance sleep. *)
+    if peer.Peer.direction = Peer.Outbound && not peer.Peer.block_relay_only
+       && pm.running && pm.network_active && not (connect_only pm)
+    then begin
+      pm.trigger_refill ();
+      wake_maintain pm
+    end;
     Lwt.return_unit
 
 (* Ban a peer *)
@@ -2201,11 +2267,14 @@ let addr_select_chance ~(now : float) (info : peer_info) : float =
 let get_connection_candidates (pm : t) (count : int) : peer_info list =
   let now = Unix.gettimeofday () in
   let candidates = Hashtbl.fold (fun _ info acc ->
-    (* Filter: not banned, not too many failures, not recently tried, not connected *)
+    (* Filter: not banned, not too many failures, not recently tried, not connected,
+       not already dialing, and not colliding with an active outbound netgroup *)
     if info.banned_until < now &&
        info.failures < pm.config.max_failures &&
        now -. info.last_attempt > pm.config.retry_delay &&
-       not (List.exists (fun p -> p.Peer.addr = info.address) pm.peers)
+       not (List.exists (fun p -> p.Peer.addr = info.address) pm.peers) &&
+       not (Hashtbl.mem pm.outbound_dialing (info.address, info.port)) &&
+       not (would_violate_netgroup_diversity pm info.address)
     then info :: acc
     else acc
   ) pm.known_addrs [] in
@@ -2234,6 +2303,67 @@ let get_connection_candidates (pm : t) (count : int) : peer_info list =
         else pick (n - 1) tried fr (f :: acc)
   in
   pick count (weighted_order tried) (weighted_order fresh) []
+
+(* Bounded parallel outbound full-relay refill parameters.
+   When full-relay outbound count drops below [max_outbound], we dial up to
+   [min max_parallel_outbound_dials (max min_parallel_outbound_dials (needed * 2))]
+   distinct-netgroup candidates concurrently so a single dead/slow candidate
+   does not stall recovery below 8 peers, while [add_peer_internal] re-checks
+   [max_outbound] after handshake so concurrent completions never overshoot. *)
+let min_parallel_outbound_dials = 3
+let max_parallel_outbound_dials = 8
+let outbound_refill_interval = 2.0
+let maintain_idle_interval = 10.0
+
+let active_outbound_count (pm : t) : int =
+  List.length (List.filter (fun p ->
+    p.Peer.state = Peer.Ready && p.Peer.direction = Peer.Outbound
+    && not p.Peer.block_relay_only
+  ) pm.peers)
+
+let trigger_outbound_refill (pm : t) : unit =
+  if pm.running && pm.network_active && not (connect_only pm) then begin
+    let needed = pm.config.max_outbound - active_outbound_count pm in
+    if needed > 0 then begin
+      let target_dials =
+        min max_parallel_outbound_dials
+          (max min_parallel_outbound_dials (needed * 2))
+      in
+      let in_flight = Hashtbl.length pm.outbound_dialing in
+      let to_launch = target_dials - in_flight in
+      if to_launch > 0 then begin
+        let seen_ng = Hashtbl.create 16 in
+        Hashtbl.iter (fun (a, _) () ->
+          Hashtbl.replace seen_ng (netgroup_of_with_pm pm a) ()
+        ) pm.outbound_dialing;
+        let raw = get_connection_candidates pm (to_launch * 4) in
+        let rec take n acc = function
+          | [] -> List.rev acc
+          | _ when n <= 0 -> List.rev acc
+          | info :: rest ->
+            let ng = netgroup_of_with_pm pm info.address in
+            if Hashtbl.mem seen_ng ng then take n acc rest
+            else begin
+              Hashtbl.replace seen_ng ng ();
+              take (n - 1) (info :: acc) rest
+            end
+        in
+        let batch = take to_launch [] raw in
+        List.iter (fun info ->
+          Lwt.async (fun () ->
+            let open Lwt.Syntax in
+            let* () = add_peer pm info.address info.port in
+            if not pm.running then
+              match List.find_opt (fun p ->
+                p.Peer.addr = info.address && p.Peer.port = info.port) pm.peers
+              with
+              | Some p -> remove_peer pm p.Peer.id
+              | None -> Lwt.return_unit
+            else Lwt.return_unit)
+        ) batch
+      end
+    end
+  end
 
 (* ===================================================================
    P2P anti-eclipse: feeler connections + getaddr anti-DoS guards.
@@ -3403,10 +3533,8 @@ let check_stale_tip (pm : t) : unit Lwt.t =
       match sorted_behind with
       | (pid, _) :: _ ->
         let* () = remove_peer pm pid in
-        let candidates = get_connection_candidates pm 1 in
-        (match candidates with
-         | [] -> Lwt.return_unit
-         | c :: _ -> add_peer pm c.address c.port)
+        trigger_outbound_refill pm;
+        Lwt.return_unit
       | [] ->
         (* No tracked behind peers; fall back to lowest height *)
         let sorted_asc = List.sort (fun a b ->
@@ -3416,10 +3544,8 @@ let check_stale_tip (pm : t) : unit Lwt.t =
         | [] -> Lwt.return_unit
         | lowest :: _ ->
           let* () = remove_peer pm lowest.Peer.id in
-          let candidates = get_connection_candidates pm 1 in
-          (match candidates with
-           | [] -> Lwt.return_unit
-           | c :: _ -> add_peer pm c.address c.port))
+          trigger_outbound_refill pm;
+          Lwt.return_unit)
     end else
       Lwt.return_unit
   end else
@@ -3433,6 +3559,7 @@ let check_stale_tip (pm : t) : unit Lwt.t =
    wave2-2026-04-14/CAMLCOIN-SMALL-PATCH-FIX.md. *)
 let maintain_connections (pm : t) : unit Lwt.t =
   let open Lwt.Syntax in
+  pm.trigger_refill <- (fun () -> trigger_outbound_refill pm);
   let rec loop () =
     if not pm.running then Lwt.return_unit
     else begin
@@ -3472,22 +3599,10 @@ let maintain_connections (pm : t) : unit Lwt.t =
                chance).  One-shot, falls THROUGH after the normal DNS bootstrap
                — never replaces it.  No-op once fired / on a non-empty book. *)
             let _ : bool = maybe_add_fixed_seeds pm in
-            (* Count active outbound connections *)
-            let active_outbound = List.filter (fun p ->
-              p.Peer.state = Peer.Ready && p.Peer.direction = Peer.Outbound
-              && not p.Peer.block_relay_only
-            ) pm.peers in
-            let needed = pm.config.max_outbound - List.length active_outbound in
-            (* Try to connect to more peers if needed *)
-            let* () =
-              if needed > 0 then begin
-                let candidates = get_connection_candidates pm needed in
-                Lwt_list.iter_s (fun info ->
-                  add_peer pm info.address info.port
-                ) candidates
-              end else
-                Lwt.return_unit
-            in
+            (* Maintain full-relay outbound connections via bounded parallel
+               candidate dials so a single drop or dead candidate does not
+               stall the node below max_outbound. *)
+            trigger_outbound_refill pm;
             (* Maintain block-relay-only outbound connections *)
             let bro_needed = pm.config.max_block_relay_only - block_relay_only_count pm in
             if bro_needed > 0 then begin
@@ -3554,14 +3669,24 @@ let maintain_connections (pm : t) : unit Lwt.t =
            a no-op under --connect; fire-and-forget so a slow probe never stalls
            the connection-maintenance loop. *)
         Lwt.async (fun () -> maybe_open_feeler pm);
-        (* Sleep before next iteration *)
-        let* () = Lwt_unix.sleep 10.0 in
+        (* Sleep before next iteration: use a short refill interval while below
+           max_outbound with dialable candidates, interruptible immediately on
+           outbound disconnect or stop. *)
+        let sleep_s =
+          if pm.network_active && not connect_mode
+             && active_outbound_count pm < pm.config.max_outbound
+             && (Hashtbl.length pm.outbound_dialing > 0
+                 || get_connection_candidates pm 1 <> [])
+          then outbound_refill_interval
+          else maintain_idle_interval
+        in
+        let* () = sleep_interruptible pm sleep_s in
         loop ()
       ) (fun exn ->
         Log.warn (fun m ->
           m "maintain_connections: transient exception: %s — retrying in 10s"
             (Printexc.to_string exn));
-        let* () = Lwt_unix.sleep 10.0 in
+        let* () = sleep_interruptible pm maintain_idle_interval in
         loop ()
       )
     end
@@ -3810,6 +3935,7 @@ let enable_message_loops (pm : t) : unit =
 let stop (pm : t) : unit Lwt.t =
   let open Lwt.Syntax in
   pm.running <- false;
+  wake_maintain pm;
   (* Stop the stale peer check timer *)
   stop_stale_check_timer pm;
   (* Close the listener socket if open *)

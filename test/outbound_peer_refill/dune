@@ -1,0 +1,6 @@
+; Outbound full-relay peer refill across peer churn (DONE 3b).
+; Own directory so the shared test/dune names list is untouched.
+(test
+ (name test_outbound_peer_refill)
+ (libraries camlcoin alcotest lwt lwt.unix unix)
+ (preprocess (pps lwt_ppx)))

@@ -196,6 +196,12 @@ type anchor_info = {
   anchor_services : int64;
 }
 
+(* Kind of in-flight outbound dial tracked in [outbound_dialing]. *)
+type outbound_dial_kind =
+  | DialFullRelay
+  | DialBlockRelay
+  | DialManual
+
 (* One row of our own address table (Core net.cpp mapLocalHost /
    LocalServiceInfo).  [la_ip] is the 16-byte wire form (IPv4-mapped for
    IPv4) and is also the table key: like Core, keyed by IP only.  A manual
@@ -338,9 +344,10 @@ type t = {
   mutable discover : bool;
   mutable is_ibd : unit -> bool;
   next_local_addr_send : (int, float) Hashtbl.t;
-  (* In-flight outbound dials (addr, port) so concurrent refill batches never
-     double-dial the same peer or exceed the parallel dial cap. *)
-  outbound_dialing : (string * int, unit) Hashtbl.t;
+  (* In-flight outbound dials (addr, port) -> dial kind so concurrent full-relay,
+     block-relay, and manual outbound dials never double-dial the same endpoint
+     or starve another pool's parallel dial cap. *)
+  outbound_dialing : (string * int, outbound_dial_kind) Hashtbl.t;
   (* Interruptible sleep wakener for [maintain_connections], signalled when an
      outbound full-relay peer drops or on [stop]. *)
   mutable refill_wakeup : unit Lwt.u option;
@@ -1645,10 +1652,41 @@ let would_violate_netgroup_diversity (pm : t) (addr : string) : bool =
   let netgroup = netgroup_of_with_pm pm addr in
   Hashtbl.mem pm.outbound_netgroups netgroup
 
+(* True if at least one established outbound peer in [pm.peers] occupies [ng]. *)
+let has_connected_outbound_in_netgroup (pm : t) (ng : string) : bool =
+  List.exists (fun p ->
+    p.Peer.direction = Peer.Outbound
+    && netgroup_of_with_pm pm p.Peer.addr = ng
+  ) pm.peers
+
+(* True if at least one in-flight outbound dial occupies [ng]. *)
+let has_inflight_dial_in_netgroup (pm : t) (ng : string) : bool =
+  Hashtbl.fold (fun (a, _port) _kind acc ->
+    acc || netgroup_of_with_pm pm a = ng
+  ) pm.outbound_dialing false
+
+(* Clear [ng] from [pm.outbound_netgroups] only when no remaining connected
+   outbound peer and no in-flight outbound dial still holds it. *)
+let release_netgroup_if_unused (pm : t) (ng : string) : unit =
+  if not (has_connected_outbound_in_netgroup pm ng)
+     && not (has_inflight_dial_in_netgroup pm ng)
+  then
+    Hashtbl.remove pm.outbound_netgroups ng
+
+let inflight_dial_count (pm : t) (kind : outbound_dial_kind) : int =
+  Hashtbl.fold (fun _ k acc -> if k = kind then acc + 1 else acc)
+    pm.outbound_dialing 0
+
+let active_outbound_count (pm : t) : int =
+  List.length (List.filter (fun p ->
+    p.Peer.state = Peer.Ready && p.Peer.direction = Peer.Outbound
+    && not p.Peer.block_relay_only
+  ) pm.peers)
+
 (* Connect to a peer and add to active peers.
-   Enforces outbound netgroup diversity for eclipse protection and re-checks
-   slot/diversity invariants after the async handshake so concurrent refill
-   dials can never overshoot [max_outbound] or duplicate a netgroup. *)
+   Reserves both (addr, port) and its netgroup synchronously before the first
+   bind and re-checks slot/diversity invariants after the async handshake so
+   concurrent dials never overshoot [max_outbound] or duplicate a netgroup. *)
 let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
   let open Lwt.Syntax in
   let now = Unix.gettimeofday () in
@@ -1673,16 +1711,28 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
     Lwt.return_unit
   end
   else begin
-    Hashtbl.replace pm.outbound_dialing (addr, port) ();
+    let ng = netgroup_of_with_pm pm addr in
+    let was_running = pm.running in
+    let released_candidate = ref false in
+    Hashtbl.replace pm.outbound_dialing (addr, port) DialFullRelay;
+    Hashtbl.replace pm.outbound_netgroups ng true;
     Lwt.finalize (fun () ->
       let id = pm.next_peer_id in
       pm.next_peer_id <- pm.next_peer_id + 1;
-      (* Update last_attempt *)
-      (match Hashtbl.find_opt pm.known_addrs addr with
-       | Some info ->
-         Hashtbl.replace pm.known_addrs addr
-           { info with last_attempt = now }
-       | None -> ());
+      (* Update last_attempt (restored if a sibling dial wins the slot first) *)
+      let prev_last_attempt =
+        match Hashtbl.find_opt pm.known_addrs addr with
+        | Some info ->
+          Hashtbl.replace pm.known_addrs addr { info with last_attempt = now };
+          Some info.last_attempt
+        | None -> None
+      in
+      let restore_last_attempt () =
+        match prev_last_attempt, Hashtbl.find_opt pm.known_addrs addr with
+        | Some prev, Some cur ->
+          Hashtbl.replace pm.known_addrs addr { cur with last_attempt = prev }
+        | _ -> ()
+      in
       let peer_ref = ref None in
       Lwt.catch (fun () ->
         (* connect_outbound_negotiated tries BIP-324 v2 first (when
@@ -1700,13 +1750,17 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
           ~proxy_config:(Some pm.config.proxy_config) () in
         peer_ref := Some peer;
         (* Re-check outbound budget, duplicate peer, netgroup diversity, and
-           network_active state after the async handshake: a faster concurrent
-           dial may have already filled the slot. *)
+           network_active/running state after the async handshake: a faster
+           concurrent dial may have already filled the slot or netgroup. *)
         if (not pm.network_active)
+           || (was_running && not pm.running)
+           || is_banned pm addr
            || outbound_peer_count pm >= pm.config.max_outbound
            || List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers
-           || would_violate_netgroup_diversity pm addr
+           || has_connected_outbound_in_netgroup pm ng
         then begin
+          restore_last_attempt ();
+          released_candidate := true;
           let* () = Lwt.catch
             (fun () -> Peer.disconnect peer)
             (fun _ -> Lwt.return_unit)
@@ -1719,7 +1773,7 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
           (* Initialize stale peer tracking *)
           Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
           (* Track outbound netgroup for diversity *)
-          Hashtbl.replace pm.outbound_netgroups (netgroup_of_with_pm pm addr) true;
+          Hashtbl.replace pm.outbound_netgroups ng true;
           (* Start inventory trickling for this peer *)
           Lwt.async (fun () -> Peer.start_trickling peer);
           (* Start message loop if enabled (no-op before enable_message_loops) *)
@@ -1778,88 +1832,118 @@ let add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
       )
     ) (fun () ->
       Hashtbl.remove pm.outbound_dialing (addr, port);
+      release_netgroup_if_unused pm ng;
+      if !released_candidate
+         && pm.running && pm.network_active && not (connect_only pm)
+         && block_relay_only_count pm < pm.config.max_block_relay_only
+      then
+        wake_maintain pm;
       Lwt.return_unit)
   end
 
-(* Force-connect a peer (for addnode RPC): bypasses outbound limit and
-   netgroup diversity checks. Still checks already-connected and banned. *)
+(* Force-connect a peer (for addnode RPC / --connect): bypasses outbound limit
+   and netgroup diversity checks, while still reserving (addr, port) and its
+   netgroup while in flight so automatic dials do not collide with it. *)
 let force_add_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
   let open Lwt.Syntax in
   let now = Unix.gettimeofday () in
   if List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers then
     Lwt.return_unit
+  else if Hashtbl.mem pm.outbound_dialing (addr, port) then
+    Lwt.return_unit
   else if is_banned pm addr then
     Lwt.return_unit
   else begin
-    let id = pm.next_peer_id in
-    pm.next_peer_id <- pm.next_peer_id + 1;
-    (match Hashtbl.find_opt pm.known_addrs addr with
-     | Some info ->
-       Hashtbl.replace pm.known_addrs addr
-         { info with last_attempt = now }
-     | None -> ());
-    let peer_ref = ref None in
-    Lwt.catch (fun () ->
-      (* FIX-56: addnode RPC path also routes through configured proxy. *)
-      let* peer = Peer.connect_outbound_negotiated
-        ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
-        ~proxy_config:(Some pm.config.proxy_config) () in
-      peer_ref := Some peer;
-      pm.peers <- peer :: pm.peers;
-      Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
-      Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
-      Hashtbl.replace pm.outbound_netgroups (netgroup_of_with_pm pm addr) true;
-      Lwt.async (fun () -> Peer.start_trickling peer);
-      pm.start_msg_loop peer;
-      (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
-      on_peer_handshake pm peer;
-      let tried_bucket = move_to_tried_table pm addr in
+    let ng = netgroup_of_with_pm pm addr in
+    let was_running = pm.running in
+    Hashtbl.replace pm.outbound_dialing (addr, port) DialManual;
+    Hashtbl.replace pm.outbound_netgroups ng true;
+    Lwt.finalize (fun () ->
+      let id = pm.next_peer_id in
+      pm.next_peer_id <- pm.next_peer_id + 1;
       (match Hashtbl.find_opt pm.known_addrs addr with
        | Some info ->
          Hashtbl.replace pm.known_addrs addr
-           { info with
-             last_connected = now;
-             last_success = now;
-             failures = 0;
-             table_status = InTried tried_bucket }
-       | None ->
-         Hashtbl.replace pm.known_addrs addr
-           { address = addr;
-             port;
-             services = Peer.services_to_int64 peer.services;
-             last_connected = now;
-             last_attempt = now;
-             last_success = now;
-             failures = 0;
-             banned_until = 0.0;
-             source = Manual;
-             table_status = InTried tried_bucket });
-      Lwt.return_unit
-    ) (fun exn ->
-      (* Tear down peer fd/channels on handshake failure; Peer.connect
-         already closed its own fd if it was the one to raise. *)
-      let* () = match !peer_ref with
-        | None -> Lwt.return_unit
-        | Some peer ->
-          Lwt.catch
+           { info with last_attempt = now }
+       | None -> ());
+      let peer_ref = ref None in
+      Lwt.catch (fun () ->
+        (* FIX-56: addnode RPC path also routes through configured proxy. *)
+        let* peer = Peer.connect_outbound_negotiated
+          ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
+          ~proxy_config:(Some pm.config.proxy_config) () in
+        peer_ref := Some peer;
+        if (was_running && not pm.running)
+           || is_banned pm addr
+           || List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers
+        then begin
+          let* () = Lwt.catch
             (fun () -> Peer.disconnect peer)
             (fun _ -> Lwt.return_unit)
-      in
-      Log.debug (fun m -> m "Force connect to %s:%d failed: %s"
-        addr port (Printexc.to_string exn));
-      (match Hashtbl.find_opt pm.known_addrs addr with
-       | Some info ->
-         Hashtbl.replace pm.known_addrs addr
-           { info with
-             failures = info.failures + 1;
-             last_attempt = now }
-       | None -> ());
-      Lwt.return_unit
-    )
+          in
+          Lwt.return_unit
+        end else begin
+          pm.peers <- peer :: pm.peers;
+          Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
+          Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
+          Hashtbl.replace pm.outbound_netgroups ng true;
+          Lwt.async (fun () -> Peer.start_trickling peer);
+          pm.start_msg_loop peer;
+          (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
+          on_peer_handshake pm peer;
+          let tried_bucket = move_to_tried_table pm addr in
+          (match Hashtbl.find_opt pm.known_addrs addr with
+           | Some info ->
+             Hashtbl.replace pm.known_addrs addr
+               { info with
+                 last_connected = now;
+                 last_success = now;
+                 failures = 0;
+                 table_status = InTried tried_bucket }
+           | None ->
+             Hashtbl.replace pm.known_addrs addr
+               { address = addr;
+                 port;
+                 services = Peer.services_to_int64 peer.services;
+                 last_connected = now;
+                 last_attempt = now;
+                 last_success = now;
+                 failures = 0;
+                 banned_until = 0.0;
+                 source = Manual;
+                 table_status = InTried tried_bucket });
+          Lwt.return_unit
+        end
+      ) (fun exn ->
+        (* Tear down peer fd/channels on handshake failure; Peer.connect
+           already closed its own fd if it was the one to raise. *)
+        let* () = match !peer_ref with
+          | None -> Lwt.return_unit
+          | Some peer ->
+            Lwt.catch
+              (fun () -> Peer.disconnect peer)
+              (fun _ -> Lwt.return_unit)
+        in
+        Log.debug (fun m -> m "Force connect to %s:%d failed: %s"
+          addr port (Printexc.to_string exn));
+        (match Hashtbl.find_opt pm.known_addrs addr with
+         | Some info ->
+           Hashtbl.replace pm.known_addrs addr
+             { info with
+               failures = info.failures + 1;
+               last_attempt = now }
+         | None -> ());
+        Lwt.return_unit
+      )
+    ) (fun () ->
+      Hashtbl.remove pm.outbound_dialing (addr, port);
+      release_netgroup_if_unused pm ng;
+      Lwt.return_unit)
   end
 
-(* Connect a block-relay-only peer: same as add_peer but marks the peer
-   as block_relay_only=true so it never relays transactions. *)
+(* Connect a block-relay-only peer: reserves (addr, port) and its netgroup
+   before the first bind, re-checks diversity/slot limits after the handshake,
+   and marks the peer as block_relay_only=true so it never relays transactions. *)
 let add_block_relay_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
   let open Lwt.Syntax in
   let now = Unix.gettimeofday () in
@@ -1867,66 +1951,108 @@ let add_block_relay_peer (pm : t) (addr : string) (port : int) : unit Lwt.t =
     Lwt.return_unit
   else if List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers then
     Lwt.return_unit
+  else if Hashtbl.mem pm.outbound_dialing (addr, port) then
+    Lwt.return_unit
   else if is_banned pm addr then
     Lwt.return_unit
   else if would_violate_netgroup_diversity pm addr then
     Lwt.return_unit
   else begin
-    let id = pm.next_peer_id in
-    pm.next_peer_id <- pm.next_peer_id + 1;
-    (match Hashtbl.find_opt pm.known_addrs addr with
-     | Some info ->
-       Hashtbl.replace pm.known_addrs addr { info with last_attempt = now }
-     | None -> ());
-    let peer_ref = ref None in
-    Lwt.catch (fun () ->
-      (* FIX-56: block-relay-only outbound also routes through configured
-         proxy / overlay. *)
-      let* peer = Peer.connect_outbound_negotiated
-        ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
-        ~proxy_config:(Some pm.config.proxy_config) () in
-      peer_ref := Some peer;
-      peer.Peer.block_relay_only <- true;
-      pm.peers <- peer :: pm.peers;
-      Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
-      Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
-      Hashtbl.replace pm.outbound_netgroups (netgroup_of_with_pm pm addr) true;
-      Lwt.async (fun () -> Peer.start_trickling peer);
-      (* Start message loop if enabled (no-op before enable_message_loops) *)
-      pm.start_msg_loop peer;
-      (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
-      on_peer_handshake pm peer;
-      let tried_bucket = move_to_tried_table pm addr in
-      (match Hashtbl.find_opt pm.known_addrs addr with
-       | Some info ->
-         Hashtbl.replace pm.known_addrs addr
-           { info with last_connected = now; last_success = now;
-             failures = 0; table_status = InTried tried_bucket }
-       | None ->
-         Hashtbl.replace pm.known_addrs addr
-           { address = addr; port;
-             services = Peer.services_to_int64 peer.services;
-             last_connected = now; last_attempt = now; last_success = now;
-             failures = 0; banned_until = 0.0; source = Manual;
-             table_status = InTried tried_bucket });
-      Log.info (fun m -> m "Connected block-relay-only peer %d (%s)" peer.Peer.id addr);
-      Lwt.return_unit
-    ) (fun _exn ->
-      (* Tear down peer fd/channels if handshake failed after connect. *)
-      let* () = match !peer_ref with
-        | None -> Lwt.return_unit
-        | Some peer ->
-          Lwt.catch
+    let ng = netgroup_of_with_pm pm addr in
+    let was_running = pm.running in
+    let released_candidate = ref false in
+    Hashtbl.replace pm.outbound_dialing (addr, port) DialBlockRelay;
+    Hashtbl.replace pm.outbound_netgroups ng true;
+    Lwt.finalize (fun () ->
+      let id = pm.next_peer_id in
+      pm.next_peer_id <- pm.next_peer_id + 1;
+      let prev_last_attempt =
+        match Hashtbl.find_opt pm.known_addrs addr with
+        | Some info ->
+          Hashtbl.replace pm.known_addrs addr { info with last_attempt = now };
+          Some info.last_attempt
+        | None -> None
+      in
+      let restore_last_attempt () =
+        match prev_last_attempt, Hashtbl.find_opt pm.known_addrs addr with
+        | Some prev, Some cur ->
+          Hashtbl.replace pm.known_addrs addr { cur with last_attempt = prev }
+        | _ -> ()
+      in
+      let peer_ref = ref None in
+      Lwt.catch (fun () ->
+        (* FIX-56: block-relay-only outbound also routes through configured
+           proxy / overlay. *)
+        let* peer = Peer.connect_outbound_negotiated
+          ~network:pm.network ~addr ~port ~id ~our_height:pm.our_height
+          ~proxy_config:(Some pm.config.proxy_config) () in
+        peer_ref := Some peer;
+        if (not pm.network_active)
+           || (was_running && not pm.running)
+           || is_banned pm addr
+           || block_relay_only_count pm >= pm.config.max_block_relay_only
+           || List.exists (fun p -> p.Peer.addr = addr && p.Peer.port = port) pm.peers
+           || has_connected_outbound_in_netgroup pm ng
+        then begin
+          restore_last_attempt ();
+          released_candidate := true;
+          let* () = Lwt.catch
             (fun () -> Peer.disconnect peer)
             (fun _ -> Lwt.return_unit)
-      in
-      (match Hashtbl.find_opt pm.known_addrs addr with
-       | Some info ->
-         Hashtbl.replace pm.known_addrs addr
-           { info with failures = info.failures + 1; last_attempt = now }
-       | None -> ());
-      Lwt.return_unit
-    )
+          in
+          Lwt.return_unit
+        end else begin
+          peer.Peer.block_relay_only <- true;
+          pm.peers <- peer :: pm.peers;
+          Hashtbl.replace pm.peer_connected_time peer.Peer.id now;
+          Hashtbl.replace pm.stale_state peer.Peer.id (create_stale_state ());
+          Hashtbl.replace pm.outbound_netgroups ng true;
+          Lwt.async (fun () -> Peer.start_trickling peer);
+          (* Start message loop if enabled (no-op before enable_message_loops) *)
+          pm.start_msg_loop peer;
+          (* Self-address discovery + initial announcement (Core MaybeSendAddr). *)
+          on_peer_handshake pm peer;
+          let tried_bucket = move_to_tried_table pm addr in
+          (match Hashtbl.find_opt pm.known_addrs addr with
+           | Some info ->
+             Hashtbl.replace pm.known_addrs addr
+               { info with last_connected = now; last_success = now;
+                 failures = 0; table_status = InTried tried_bucket }
+           | None ->
+             Hashtbl.replace pm.known_addrs addr
+               { address = addr; port;
+                 services = Peer.services_to_int64 peer.services;
+                 last_connected = now; last_attempt = now; last_success = now;
+                 failures = 0; banned_until = 0.0; source = Manual;
+                 table_status = InTried tried_bucket });
+          Log.info (fun m -> m "Connected block-relay-only peer %d (%s)" peer.Peer.id addr);
+          Lwt.return_unit
+        end
+      ) (fun _exn ->
+        (* Tear down peer fd/channels if handshake failed after connect. *)
+        let* () = match !peer_ref with
+          | None -> Lwt.return_unit
+          | Some peer ->
+            Lwt.catch
+              (fun () -> Peer.disconnect peer)
+              (fun _ -> Lwt.return_unit)
+        in
+        (match Hashtbl.find_opt pm.known_addrs addr with
+         | Some info ->
+           Hashtbl.replace pm.known_addrs addr
+             { info with failures = info.failures + 1; last_attempt = now }
+         | None -> ());
+        Lwt.return_unit
+      )
+    ) (fun () ->
+      Hashtbl.remove pm.outbound_dialing (addr, port);
+      release_netgroup_if_unused pm ng;
+      if !released_candidate
+         && pm.running && pm.network_active && not (connect_only pm)
+         && active_outbound_count pm < pm.config.max_outbound
+      then
+        wake_maintain pm;
+      Lwt.return_unit)
   end
 
 (* Remove a peer by id *)
@@ -1956,16 +2082,17 @@ let remove_peer (pm : t) (peer_id : int) : unit Lwt.t =
     Hashtbl.remove pm.next_local_addr_send peer_id;
     (* Clean up stale peer tracking *)
     Hashtbl.remove pm.stale_state peer_id;
-    (* Remove from outbound netgroup tracking if outbound peer *)
+    (* Remove from outbound netgroup tracking only when no remaining connected
+       outbound peer and no in-flight outbound dial still holds the netgroup. *)
     if peer.Peer.direction = Peer.Outbound then
-      Hashtbl.remove pm.outbound_netgroups (netgroup_of_with_pm pm peer.Peer.addr);
+      release_netgroup_if_unused pm (netgroup_of_with_pm pm peer.Peer.addr);
     (* Remove from high-bandwidth compact block list (BIP 152) *)
     pm.hb_compact_peers <- List.filter ((<>) peer_id) pm.hb_compact_peers;
     List.iter (fun hook -> try hook peer_id with _ -> ()) pm.peer_removed_hooks;
-    (* Immediately trigger outbound refill when a full-relay outbound peer
-       drops so we do not sit below max_outbound waiting for the periodic
-       maintenance sleep. *)
-    if peer.Peer.direction = Peer.Outbound && not peer.Peer.block_relay_only
+    (* Immediately trigger outbound refill when an outbound peer drops so
+       neither full-relay nor block-relay sits below target waiting for the
+       periodic maintenance sleep. *)
+    if peer.Peer.direction = Peer.Outbound
        && pm.running && pm.network_active && not (connect_only pm)
     then begin
       pm.trigger_refill ();
@@ -2315,11 +2442,27 @@ let max_parallel_outbound_dials = 8
 let outbound_refill_interval = 2.0
 let maintain_idle_interval = 10.0
 
-let active_outbound_count (pm : t) : int =
-  List.length (List.filter (fun p ->
-    p.Peer.state = Peer.Ready && p.Peer.direction = Peer.Outbound
-    && not p.Peer.block_relay_only
-  ) pm.peers)
+let select_distinct_netgroup_candidates (pm : t) (limit : int) : peer_info list =
+  if limit <= 0 then []
+  else begin
+    let seen_ng = Hashtbl.create 16 in
+    Hashtbl.iter (fun (a, _) _kind ->
+      Hashtbl.replace seen_ng (netgroup_of_with_pm pm a) ()
+    ) pm.outbound_dialing;
+    let raw = get_connection_candidates pm (max (limit * 8) 64) in
+    let rec take n acc = function
+      | [] -> List.rev acc
+      | _ when n <= 0 -> List.rev acc
+      | info :: rest ->
+        let ng = netgroup_of_with_pm pm info.address in
+        if Hashtbl.mem seen_ng ng then take n acc rest
+        else begin
+          Hashtbl.replace seen_ng ng ();
+          take (n - 1) (info :: acc) rest
+        end
+    in
+    take limit [] raw
+  end
 
 let trigger_outbound_refill (pm : t) : unit =
   if pm.running && pm.network_active && not (connect_only pm) then begin
@@ -2329,30 +2472,48 @@ let trigger_outbound_refill (pm : t) : unit =
         min max_parallel_outbound_dials
           (max min_parallel_outbound_dials (needed * 2))
       in
-      let in_flight = Hashtbl.length pm.outbound_dialing in
+      let in_flight = inflight_dial_count pm DialFullRelay in
       let to_launch = target_dials - in_flight in
       if to_launch > 0 then begin
-        let seen_ng = Hashtbl.create 16 in
-        Hashtbl.iter (fun (a, _) () ->
-          Hashtbl.replace seen_ng (netgroup_of_with_pm pm a) ()
-        ) pm.outbound_dialing;
-        let raw = get_connection_candidates pm (to_launch * 4) in
-        let rec take n acc = function
-          | [] -> List.rev acc
-          | _ when n <= 0 -> List.rev acc
-          | info :: rest ->
-            let ng = netgroup_of_with_pm pm info.address in
-            if Hashtbl.mem seen_ng ng then take n acc rest
-            else begin
-              Hashtbl.replace seen_ng ng ();
-              take (n - 1) (info :: acc) rest
-            end
-        in
-        let batch = take to_launch [] raw in
+        let batch = select_distinct_netgroup_candidates pm to_launch in
         List.iter (fun info ->
+          let dial = add_peer pm info.address info.port in
           Lwt.async (fun () ->
             let open Lwt.Syntax in
-            let* () = add_peer pm info.address info.port in
+            let* () = dial in
+            if not pm.running then
+              match List.find_opt (fun p ->
+                p.Peer.addr = info.address && p.Peer.port = info.port) pm.peers
+              with
+              | Some p -> remove_peer pm p.Peer.id
+              | None -> Lwt.return_unit
+            else Lwt.return_unit)
+        ) batch
+      end
+    end
+  end
+
+let trigger_block_relay_refill (pm : t) : unit =
+  if pm.running && pm.network_active && not (connect_only pm) then begin
+    let bro_needed =
+      pm.config.max_block_relay_only - block_relay_only_count pm
+    in
+    if bro_needed > 0 then begin
+      let target_dials =
+        if active_outbound_count pm >= pm.config.max_outbound then
+          min max_parallel_outbound_dials (bro_needed * 2)
+        else
+          bro_needed
+      in
+      let in_flight = inflight_dial_count pm DialBlockRelay in
+      let to_launch = target_dials - in_flight in
+      if to_launch > 0 then begin
+        let batch = select_distinct_netgroup_candidates pm to_launch in
+        List.iter (fun info ->
+          let dial = add_block_relay_peer pm info.address info.port in
+          Lwt.async (fun () ->
+            let open Lwt.Syntax in
+            let* () = dial in
             if not pm.running then
               match List.find_opt (fun p ->
                 p.Peer.addr = info.address && p.Peer.port = info.port) pm.peers
@@ -2428,6 +2589,7 @@ let select_for_feeler (pm : t) : (string * int) option =
         info.banned_until < now &&
         is_routable info.address &&
         now -. info.last_attempt > pm.config.retry_delay &&
+        not (Hashtbl.mem pm.outbound_dialing (info.address, info.port)) &&
         not (List.exists (fun p -> p.Peer.addr = info.address) pm.peers) ->
       info :: acc
     | _ -> acc
@@ -3559,7 +3721,10 @@ let check_stale_tip (pm : t) : unit Lwt.t =
    wave2-2026-04-14/CAMLCOIN-SMALL-PATCH-FIX.md. *)
 let maintain_connections (pm : t) : unit Lwt.t =
   let open Lwt.Syntax in
-  pm.trigger_refill <- (fun () -> trigger_outbound_refill pm);
+  pm.trigger_refill <-
+    (fun () ->
+      trigger_outbound_refill pm;
+      trigger_block_relay_refill pm);
   let rec loop () =
     if not pm.running then Lwt.return_unit
     else begin
@@ -3599,19 +3764,11 @@ let maintain_connections (pm : t) : unit Lwt.t =
                chance).  One-shot, falls THROUGH after the normal DNS bootstrap
                — never replaces it.  No-op once fired / on a non-empty book. *)
             let _ : bool = maybe_add_fixed_seeds pm in
-            (* Maintain full-relay outbound connections via bounded parallel
-               candidate dials so a single drop or dead candidate does not
-               stall the node below max_outbound. *)
+            (* Maintain full-relay and block-relay-only outbound connections
+               via bounded parallel distinct-netgroup candidate dials. *)
             trigger_outbound_refill pm;
-            (* Maintain block-relay-only outbound connections *)
-            let bro_needed = pm.config.max_block_relay_only - block_relay_only_count pm in
-            if bro_needed > 0 then begin
-              let candidates = get_connection_candidates pm bro_needed in
-              Lwt_list.iter_s (fun info ->
-                add_block_relay_peer pm info.address info.port
-              ) candidates
-            end else
-              Lwt.return_unit
+            trigger_block_relay_refill pm;
+            Lwt.return_unit
           end
         in
         (* Ping idle peers *)
@@ -3674,9 +3831,10 @@ let maintain_connections (pm : t) : unit Lwt.t =
            outbound disconnect or stop. *)
         let sleep_s =
           if pm.network_active && not connect_mode
-             && active_outbound_count pm < pm.config.max_outbound
+             && (active_outbound_count pm < pm.config.max_outbound
+                 || block_relay_only_count pm < pm.config.max_block_relay_only)
              && (Hashtbl.length pm.outbound_dialing > 0
-                 || get_connection_candidates pm 1 <> [])
+                 || Hashtbl.length pm.known_addrs > 0)
           then outbound_refill_interval
           else maintain_idle_interval
         in

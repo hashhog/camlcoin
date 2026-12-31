@@ -1,5 +1,7 @@
 # camlcoin
 
+> **Archive Notice (`v1.1.0`, December 2026):** Read-only snapshot from the 10-client [HashHog](https://github.com/hashhog) Bitcoin mainnet differential validation study (December 28, 2026 mainnet soak commit tagged `mainnet-2026-12-28`).
+
 A Bitcoin full node written from scratch in OCaml. One of the ten [hashhog](https://github.com/hashhog) nodes.
 
 > **Experimental.** hashhog nodes are independent re-implementations of Bitcoin Core for research and testing. Do not use them with real funds.
